@@ -153,6 +153,7 @@ $('join').onclick = () => {
 // The listener only sends a request. The song itself is controlled on the sharer's device.
 function sendCmd(cmd){ if (conn && conn.open) conn.send({ t:'cmd', cmd }); }
 document.querySelectorAll('#ctrls button').forEach(b => { b.onclick = () => {
+  if (shareCall) return runCmd(b.dataset.cmd);
   sendCmd(b.dataset.cmd);
   const m = $('music');
   if (m.srcObject && m.paused) m.play().catch(() => {});
@@ -178,8 +179,10 @@ function runCmd(cmd){
 function sendState(){
   if (!shareCall || !conn || !conn.open) return;
   const p = $('player');
-  conn.send({ t:'state', mode: tabCap ? 'tab' : 'files', playing: !p.paused, time: p.currentTime || 0,
-    dur: isFinite(p.duration) ? p.duration : 0, i: qi, n: queue.length });
+  const state = { t:'state', mode: tabCap ? 'tab' : 'files', playing: !p.paused, time: p.currentTime || 0,
+    dur: isFinite(p.duration) ? p.duration : 0, i: qi, n: queue.length };
+  conn.send(state);
+  showRemote(tabCap ? { mode:'none' } : state); // the sharer gets the same buttons
 }
 ['play','pause','seeked','durationchange'].forEach(ev => $('player').addEventListener(ev, sendState));
 $('player').addEventListener('timeupdate', () => {
@@ -256,6 +259,7 @@ function startCall(stream){
 function stopSharing(){
   if (shareCall) { shareCall.close(); shareCall = null; }
   if (conn && conn.open) conn.send({ t:'state', mode:'none' });
+  showRemote({ mode:'none' });
   if (tabCap) { tabCap.getTracks().forEach(t => t.stop()); tabCap = null; }
   const p = $('player'); p.pause(); p.classList.add('hide');
   $('stop').classList.add('hide'); $('tab').textContent = 'Share a browser tab (computer only)';
