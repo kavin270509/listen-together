@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Listen Together (share audio)</title>
+<style>
+  :root{--bg:#161320;--card:#221d33;--ink:#f4f0fb;--mute:#a199bd;--accent:#7cc4ff;--warn:#ffb86b}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;display:grid;place-items:center;padding:16px}
+  main{width:100%;max-width:440px;background:var(--card);border-radius:22px;padding:22px;display:grid;gap:16px}
+  h1{margin:0;font-size:1.5rem}
+  p,li{margin:0;color:var(--mute)}
+  ol{margin:0;padding-left:20px;display:grid;gap:4px}
+  .row{display:flex;gap:8px}
+  input{flex:1;min-width:0;padding:12px;border-radius:12px;border:1px solid #3b3458;background:#171329;color:var(--ink);font:inherit}
+  button{padding:12px 16px;border:0;border-radius:12px;background:var(--accent);color:#07253d;font:inherit;font-weight:600;cursor:pointer}
+  button.alt{background:#383056;color:var(--ink)}
+  button:focus-visible,input:focus-visible{outline:2px solid var(--warn);outline-offset:2px}
+  #status{font-weight:600}
+  #msg{color:var(--warn);min-height:1.5em}
+  section{display:grid;gap:10px}
+  .hide{display:none}
+</style>
+</head>
+<body>
+<main>
+  <div>
+    <h1>Listen Together</h1>
+    <p>One of you plays music in a browser tab and shares its sound. The other hears it live, and you can talk at the same time. Use headphones.</p>
+  </div>
+
+  <section>
+    <button id="create">Start a room</button>
+    <div class="row">
+      <input id="code" placeholder="Friend's room code" inputmode="numeric" maxlength="6">
+      <button id="join" class="alt">Join</button>
+    </div>
+    <div id="status">Not connected</div>
+  </section>
+
+  <section id="share-box" class="hide">
+    <ol>
+      <li>Open your music (for example open.spotify.com) in its own Chrome or Edge tab.</li>
+      <li>Click the button below, choose that tab, and tick "Also share tab audio".</li>
+      <li>Press play in that tab.</li>
+    </ol>
+    <button id="share">Share my music</button>
+  </section>
+
+  <div id="msg" role="status"></div>
+  <audio id="voice" autoplay></audio>
+  <audio id="music" autoplay></audio>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const say = t => { $('msg').textContent = t || ''; };
+const setStatus = t => { $('status').textContent = t; };
+let peer, conn, musicCall;
+
+// Ask for stereo, higher quality audio so music does not sound like a phone call
+const sdpT = s => s.replace('useinbandfec=1', 'useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=192000');
+const mic = () => navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true } });
+
+async function onCall(call){
+  if (call.metadata && call.metadata.kind === 'music') {
+    call.answer(undefined, { sdpTransform: sdpT });
+    call.on('stream', s => {
+      $('music').srcObject = s;
+      $('music').play().catch(() => say('Tap anywhere on the page to start the music sound.'));
+      setStatus('Friend is sharing music');
+    });
+    call.on('close', () => { $('music').srcObject = null; setStatus('Connected. Voice is live.'); });
+  } else {
+    call.answer(await mic());
+    call.on('stream', s => { $('voice').srcObject = s; });
+  }
+}
+
+function wire(c){
+  conn = c;
+  c.on('open', () => { setStatus('Connected. Voice is live.'); $('share-box').classList.remove('hide'); });
+  c.on('close', () => setStatus('Friend left the room'));
+}
+
+$('create').onclick = async () => {
+  try { await mic(); } catch { return setStatus('Allow the microphone to continue'); }
+  const code = String(Math.floor(1000 + Math.random() * 9000));
+  peer = new Peer('listen-share-' + code);
+  peer.on('open', () => setStatus('Room code: ' + code + '. Share it with your friend.'));
+  peer.on('connection', wire);
+  peer.on('call', onCall);
+  peer.on('error', e => setStatus('Error: ' + e.type));
+};
+
+$('join').onclick = async () => {
+  const code = $('code').value.trim();
+  if (!code) return setStatus('Enter the room code first');
+  let stream;
+  try { stream = await mic(); } catch { return setStatus('Allow the microphone to continue'); }
+  peer = new Peer();
+  peer.on('call', onCall);
+  peer.on('open', () => {
+    setStatus('Connecting...');
+    wire(peer.connect('listen-share-' + code, { reliable:true }));
+    peer.call('listen-share-' + code, stream, { metadata:{ kind:'voice' } })
+        .on('stream', s => { $('voice').srcObject = s; });
+  });
+  peer.on('error', e => setStatus('Error: ' + e.type));
+};
+
+$('share').onclick = async () => {
+  if (!conn || !conn.open) return say('Connect with your friend first.');
+  if (!navigator.mediaDevices.getDisplayMedia) return say('This device cannot share audio. Use Chrome or Edge on a computer.');
+  let cap;
+  try {
+    cap = await navigator.mediaDevices.getDisplayMedia({ video:true,
+      audio:{ echoCancellation:false, noiseSuppression:false, autoGainControl:false } });
+  } catch { return say('Sharing was cancelled.'); }
+  const tracks = cap.getAudioTracks();
+  if (!tracks.length) {
+    cap.getTracks().forEach(t => t.stop());
+    return say('No sound was shared. Choose a Chrome tab and tick "Also share tab audio".');
+  }
+  say('');
+  // Only the audio goes to your friend; the video part of the capture is never sent
+  musicCall = peer.call(conn.peer, new MediaStream(tracks), { metadata:{ kind:'music' }, sdpTransform: sdpT });
+  $('share').textContent = 'Sharing. Click to stop';
+  const stop = () => { cap.getTracks().forEach(t => t.stop()); if (musicCall) musicCall.close(); $('share').textContent = 'Share my music'; $('share').onclick = start; };
+  const start = $('share').onclick;
+  tracks[0].onended = stop;
+  $('share').onclick = stop;
+};
+</script>
+</body>
+</html>
