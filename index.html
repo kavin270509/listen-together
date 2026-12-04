@@ -18,7 +18,14 @@
   button:focus-visible,input:focus-visible,label.btn:focus-within{outline:2px solid var(--warn);outline-offset:2px}
   input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
   #status{font-weight:600}
-  #now{color:var(--ink)}
+  #now{color:var(--ink);font-size:1.2rem;font-weight:600;text-align:center;padding:14px;border-radius:12px;background:#171329;overflow-wrap:anywhere}
+  #now:empty{display:none}
+  #snap{position:relative;border-radius:16px;overflow:hidden;padding:14px;background:#26331c}
+  #snapBg{position:absolute;inset:-24px;background-size:cover;background-position:center;filter:blur(24px) brightness(.55)}
+  #snap p{position:relative;margin:0 0 8px;color:#dfe9d0;font-size:.9rem}
+  #snap img{position:relative;display:block;width:100%;height:auto;border-radius:10px}
+  #pickCanvas{width:100%;border-radius:10px;touch-action:none;cursor:crosshair;background:#000}
+  .off{position:fixed;left:-9999px;top:0;width:2px;height:2px}
   #msg{color:var(--warn);min-height:1.5em}
   section{display:grid;gap:10px}
   audio{width:100%}
@@ -41,13 +48,20 @@
     <div id="status">Not connected</div>
   </section>
 
+  <div id="now" aria-live="polite"></div>
+  <div id="snap" class="hide"><div id="snapBg"></div><p>Now playing</p><img id="snapImg" alt="Current song"></div>
+
   <section id="share-box" class="hide">
     <label class="btn" id="pickLabel">Share songs from this device
       <input id="files" type="file" accept="audio/*" multiple>
     </label>
     <button id="tab" class="alt hide">Share a browser tab (computer only)</button>
-    <p id="now"></p>
     <audio id="player" controls class="hide"></audio>
+    <div id="pick" class="hide">
+      <p>Drag a box around the song picture and name once. Your friend sees what is inside the box, and it updates by itself when the song changes.</p>
+      <canvas id="pickCanvas"></canvas>
+    </div>
+    <video id="tabVideo" class="off" muted playsinline></video>
     <button id="stop" class="alt hide">Stop sharing</button>
     <button id="hear" class="hide">Tap to hear the music</button>
   </section>
@@ -61,7 +75,8 @@
 const $ = id => document.getElementById(id);
 const say = t => { $('msg').textContent = t || ''; };
 const setStatus = t => { $('status').textContent = t; };
-let peer, conn, shareCall, ctx, dest, tabCap, queue = [], qi = 0, wake;
+let peer, conn, shareCall, ctx, dest, tabCap, queue = [], qi = 0, wake, curTitle = '', titleTimer, curSnap = '', snapTimer, lastSig = null, box = { x:0.01, y:0.9, w:0.28, h:0.09 };
+try { box = JSON.parse(localStorage.getItem('songBox')) || box; } catch {}
 
 // Ask for stereo, higher quality audio so music does not sound like a phone call
 const sdpT = s => s.replace('useinbandfec=1', 'useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=192000');
@@ -79,7 +94,7 @@ function onCall(call){
     setStatus('Friend is sharing music');
     setMedia('Friend\'s music');
   });
-  call.on('close', () => { $('music').srcObject = null; $('now').textContent = ''; setStatus('Connected'); });
+  call.on('close', () => { $('music').srcObject = null; $('now').textContent = ''; $('snap').classList.add('hide'); setStatus('Connected'); });
 }
 $('hear').onclick = () => { $('music').play(); $('hear').classList.add('hide'); say(''); };
 
@@ -89,7 +104,13 @@ function wire(c){
   c.on('open', () => { setStatus('Connected'); $('share-box').classList.remove('hide'); });
   c.on('close', () => setStatus('Friend left the room'));
   c.on('data', m => {
-    if (m && m.t === 'title') { $('now').textContent = 'Now playing: ' + m.name; setMedia(m.name); }
+    if (m && m.t === 'title') { $('snap').classList.add('hide'); $('now').textContent = 'Now playing: ' + m.name; setMedia(m.name); }
+    if (m && m.t === 'snap') {
+      $('now').textContent = '';
+      $('snapImg').src = m.img;
+      $('snapBg').style.backgroundImage = 'url(' + m.img + ')';
+      $('snap').classList.remove('hide');
+    }
   });
 }
 $('create').onclick = () => {
@@ -144,6 +165,12 @@ function startCall(stream){
   shareCall = peer.call(conn.peer, stream, { metadata:{ kind:'music' }, sdpTransform: sdpT });
   $('stop').classList.remove('hide');
   keepAwake();
+  clearInterval(titleTimer);
+  titleTimer = setInterval(() => {
+    if (!conn || !conn.open) return;
+    if (curTitle) conn.send({ t:'title', name: curTitle });
+    if (curSnap) conn.send({ t:'snap', img: curSnap });
+  }, 3000);
 }
 function stopSharing(){
   if (shareCall) { shareCall.close(); shareCall = null; }
@@ -151,6 +178,9 @@ function stopSharing(){
   const p = $('player'); p.pause(); p.classList.add('hide');
   $('stop').classList.add('hide'); $('tab').textContent = 'Share a browser tab (computer only)';
   $('now').textContent = '';
+  clearInterval(titleTimer); curTitle = '';
+  clearInterval(snapTimer); curSnap = ''; lastSig = null;
+  $('tabVideo').srcObject = null; $('pick').classList.add('hide');
   if (wake) { wake.release().catch(()=>{}); wake = null; }
 }
 $('stop').onclick = stopSharing;
@@ -173,7 +203,8 @@ function playIndex(i){
   p.src = p.dataset.url;
   p.play().catch(() => say('Tap play on the player to start.'));
   const name = queue[i].name.replace(/\.[^.]+$/, '');
-  $('now').textContent = 'Playing: ' + name;
+  curTitle = name;
+  $('now').textContent = 'Now playing: ' + name;
   setMedia(name);
   if (conn && conn.open) conn.send({ t:'title', name });
 }
@@ -209,13 +240,65 @@ $('tab').onclick = async () => {
   say('');
   $('player').pause();
   tabCap = cap;
-  // Only the audio goes to your friend; the video part is never sent
+  // Only the audio goes to your friend as a call; the tab picture stays here and only your chosen box is sent as a small image
   startCall(new MediaStream(tracks));
   $('tab').textContent = 'Stop sharing the tab';
-  $('now').textContent = 'Sharing a tab';
-  if (conn.open) conn.send({ t:'title', name:'a browser tab' });
+  curTitle = '';
+  $('now').textContent = '';
+  const v = $('tabVideo');
+  v.srcObject = cap;
+  v.play().catch(() => {});
+  $('pick').classList.remove('hide');
+  clearInterval(snapTimer);
+  snapTimer = setInterval(tabLoop, 400);
   tracks[0].onended = stopSharing;
 };
+
+// Draw the tab picture, show the chosen box, and send it to your friend when it changes
+function tabLoop(){
+  const v = $('tabVideo');
+  if (!v.videoWidth) return;
+  const W = v.videoWidth, H = v.videoHeight;
+  const pc = $('pickCanvas');
+  pc.width = 480; pc.height = Math.round(480 * H / W);
+  const px = pc.getContext('2d');
+  px.drawImage(v, 0, 0, pc.width, pc.height);
+  px.strokeStyle = '#ffb86b'; px.lineWidth = 2;
+  px.strokeRect(box.x * pc.width, box.y * pc.height, box.w * pc.width, box.h * pc.height);
+
+  const sx = box.x * W, sy = box.y * H, sw = box.w * W, sh = box.h * H;
+  const k = Math.min(1, 420 / sw);
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(sw * k)); c.height = Math.max(1, Math.round(sh * k));
+  c.getContext('2d').drawImage(v, sx, sy, sw, sh, 0, 0, c.width, c.height);
+
+  const t = document.createElement('canvas');
+  t.width = 32; t.height = Math.max(1, Math.round(32 * sh / sw));
+  const tx = t.getContext('2d');
+  tx.drawImage(c, 0, 0, t.width, t.height);
+  const d = tx.getImageData(0, 0, t.width, t.height).data;
+  let diff = 0;
+  if (lastSig && lastSig.length === d.length) { for (let i = 0; i < d.length; i += 4) diff += Math.abs(d[i] - lastSig[i]); diff /= d.length / 4; }
+  else diff = 99;
+  if (diff > 4) {
+    lastSig = d;
+    curSnap = c.toDataURL('image/jpeg', 0.8);
+    if (conn && conn.open) conn.send({ t:'snap', img: curSnap });
+  }
+}
+
+// Drag a box on the preview to choose the song area
+const pcv = $('pickCanvas');
+let dragStart = null;
+const posOn = e => { const r = pcv.getBoundingClientRect();
+  return { x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)) }; };
+pcv.onpointerdown = e => { dragStart = posOn(e); pcv.setPointerCapture(e.pointerId); };
+pcv.onpointermove = e => {
+  if (!dragStart) return;
+  const p = posOn(e);
+  box = { x: Math.min(dragStart.x, p.x), y: Math.min(dragStart.y, p.y), w: Math.max(0.02, Math.abs(p.x - dragStart.x)), h: Math.max(0.02, Math.abs(p.y - dragStart.y)) };
+};
+pcv.onpointerup = () => { dragStart = null; lastSig = null; try { localStorage.setItem('songBox', JSON.stringify(box)); } catch {} };
 </script>
 </body>
 </html>
