@@ -7,14 +7,15 @@
 <style>
   :root{--bg:#161320;--card:#221d33;--ink:#f4f0fb;--mute:#a199bd;--accent:#7cc4ff;--warn:#ffb86b}
   *{box-sizing:border-box}
-  body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;display:grid;place-items:center;padding:16px}
-  main{width:100%;max-width:440px;background:var(--card);border-radius:22px;padding:22px;display:grid;gap:16px}
+  body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;display:grid;grid-template-columns:minmax(0,1fr);place-items:center;padding:16px}
+  main{width:100%;max-width:440px;background:var(--card);border-radius:22px;padding:22px;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
   h1{margin:0;font-size:1.5rem}
   p{margin:0;color:var(--mute)}
   .row{display:flex;gap:8px}
   input[type=text],input[type=tel]{flex:1;min-width:0;padding:14px;border-radius:12px;border:1px solid #3b3458;background:#171329;color:var(--ink);font:inherit}
   button,label.btn{display:block;text-align:center;padding:14px 16px;border:0;border-radius:12px;background:var(--accent);color:#07253d;font:inherit;font-weight:600;cursor:pointer}
   button.alt,label.btn.alt{background:#383056;color:var(--ink)}
+  button:disabled{opacity:.4;cursor:default}
   button:focus-visible,input:focus-visible,label.btn:focus-within{outline:2px solid var(--warn);outline-offset:2px}
   input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
   #status{font-weight:600}
@@ -27,9 +28,13 @@
   #pickCanvas{width:100%;border-radius:10px;touch-action:none;cursor:crosshair;background:#000}
   .off{position:fixed;left:-9999px;top:0;width:2px;height:2px}
   #msg{color:var(--warn);min-height:1.5em}
-  section{display:grid;gap:10px}
+  section{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
   audio{width:100%}
   .hide{display:none}
+  #remote{display:grid;gap:8px;text-align:center}
+  #ctrls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr)) minmax(0,1.4fr) repeat(2,minmax(0,1fr));gap:6px}
+  #ctrls button{padding:14px 0;font-size:.95rem;white-space:nowrap}
+  #remote.hide,#ctrls.hide,#rtime.hide,#rnote.hide{display:none}
 </style>
 </head>
 <body>
@@ -50,6 +55,18 @@
 
   <div id="now" aria-live="polite"></div>
   <div id="snap" class="hide"><div id="snapBg"></div><p>Now playing</p><img id="snapImg" alt="Current song"></div>
+
+  <div id="remote" class="hide">
+    <div id="ctrls">
+      <button class="alt" data-cmd="prev" aria-label="Previous song">&#9198;&#65038;</button>
+      <button class="alt" data-cmd="back" aria-label="Back 10 seconds">&minus;10s</button>
+      <button id="rplay" data-cmd="toggle">Pause</button>
+      <button class="alt" data-cmd="fwd" aria-label="Forward 10 seconds">+10s</button>
+      <button class="alt" data-cmd="next" aria-label="Next song">&#9197;&#65038;</button>
+    </div>
+    <p id="rtime"></p>
+    <p id="rnote" class="hide">Your friend is sharing a browser tab, so only they can pause or skip it.</p>
+  </div>
 
   <section id="share-box" class="hide">
     <label class="btn" id="pickLabel">Share songs from this device
@@ -75,7 +92,7 @@
 const $ = id => document.getElementById(id);
 const say = t => { $('msg').textContent = t || ''; };
 const setStatus = t => { $('status').textContent = t; };
-let peer, conn, shareCall, ctx, dest, tabCap, queue = [], qi = 0, wake, curTitle = '', titleTimer, curSnap = '', snapTimer, lastSig = null, box = { x:0.01, y:0.9, w:0.28, h:0.09 };
+let remotePlaying = true, lastSec = -1, peer, conn, shareCall, ctx, dest, tabCap, queue = [], qi = 0, wake, curTitle = '', titleTimer, curSnap = '', snapTimer, lastSig = null, box = { x:0.01, y:0.9, w:0.28, h:0.09 };
 try { box = JSON.parse(localStorage.getItem('songBox')) || box; } catch {}
 
 // Ask for stereo, higher quality audio so music does not sound like a phone call
@@ -94,7 +111,7 @@ function onCall(call){
     setStatus('Friend is sharing music');
     setMedia('Friend\'s music');
   });
-  call.on('close', () => { $('music').srcObject = null; $('now').textContent = ''; $('snap').classList.add('hide'); setStatus('Connected'); });
+  call.on('close', () => { $('music').srcObject = null; $('now').textContent = ''; $('snap').classList.add('hide'); showRemote({ mode:'none' }); setStatus('Connected'); });
 }
 $('hear').onclick = () => { $('music').play(); $('hear').classList.add('hide'); say(''); };
 
@@ -102,8 +119,10 @@ $('hear').onclick = () => { $('music').play(); $('hear').classList.add('hide'); 
 function wire(c){
   conn = c;
   c.on('open', () => { setStatus('Connected'); $('share-box').classList.remove('hide'); });
-  c.on('close', () => setStatus('Friend left the room'));
+  c.on('close', () => { showRemote({ mode:'none' }); setStatus('Friend left the room'); });
   c.on('data', m => {
+    if (m && m.t === 'cmd') runCmd(m.cmd);
+    if (m && m.t === 'state') showRemote(m);
     if (m && m.t === 'title') { $('snap').classList.add('hide'); $('now').textContent = 'Now playing: ' + m.name; setMedia(m.name); }
     if (m && m.t === 'snap') {
       $('now').textContent = '';
@@ -130,6 +149,59 @@ $('join').onclick = () => {
   peer.on('error', e => setStatus('Error: ' + e.type));
 };
 
+/* ---------- Listener controls ---------- */
+// The listener only sends a request. The song itself is controlled on the sharer's device.
+function sendCmd(cmd){ if (conn && conn.open) conn.send({ t:'cmd', cmd }); }
+document.querySelectorAll('#ctrls button').forEach(b => { b.onclick = () => {
+  sendCmd(b.dataset.cmd);
+  const m = $('music');
+  if (m.srcObject && m.paused) m.play().catch(() => {});
+}; });
+
+function runCmd(cmd){
+  if (!shareCall || tabCap || !queue.length) return;
+  const p = $('player');
+  const resume = () => { if (ctx) ctx.resume().catch(() => {}); p.play().catch(() => say('Your friend pressed play. Tap play on the player.')); };
+  const seek = d => { if (isFinite(p.duration)) p.currentTime = Math.min(p.duration, Math.max(0, p.currentTime + d)); };
+  if (cmd === 'play') resume();
+  else if (cmd === 'pause') p.pause();
+  else if (cmd === 'toggle') p.paused ? resume() : p.pause();
+  else if (cmd === 'back') seek(-10);
+  else if (cmd === 'fwd') seek(10);
+  else if (cmd === 'next') { if (qi + 1 < queue.length) playIndex(qi + 1); }
+  // Like most music apps: "previous" restarts the song unless it has only just begun
+  else if (cmd === 'prev') { if (qi > 0 && p.currentTime < 3) playIndex(qi - 1); else { p.currentTime = 0; resume(); } }
+  sendState();
+}
+
+// Sharer tells the listener what is happening
+function sendState(){
+  if (!shareCall || !conn || !conn.open) return;
+  const p = $('player');
+  conn.send({ t:'state', mode: tabCap ? 'tab' : 'files', playing: !p.paused, time: p.currentTime || 0,
+    dur: isFinite(p.duration) ? p.duration : 0, i: qi, n: queue.length });
+}
+['play','pause','seeked','durationchange'].forEach(ev => $('player').addEventListener(ev, sendState));
+$('player').addEventListener('timeupdate', () => {
+  const sec = Math.floor($('player').currentTime);
+  if (sec !== lastSec) { lastSec = sec; sendState(); }
+});
+
+const clock = s => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+function showRemote(m){
+  const files = m.mode === 'files';
+  $('remote').classList.toggle('hide', m.mode === 'none');
+  $('ctrls').classList.toggle('hide', !files);
+  $('rtime').classList.toggle('hide', !files);
+  $('rnote').classList.toggle('hide', m.mode !== 'tab');
+  remotePlaying = files ? m.playing : true;
+  if (!files) return;
+  $('rplay').textContent = m.playing ? 'Pause' : 'Play';
+  $('rtime').textContent = clock(m.time) + ' / ' + clock(m.dur) + '  \u00b7  Song ' + (m.i + 1) + ' of ' + m.n;
+  $('ctrls').querySelector('[data-cmd=next]').disabled = m.i + 1 >= m.n;
+  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = m.playing ? 'playing' : 'paused';
+}
+
 /* ---------- Sharing ---------- */
 async function keepAwake(){
   if (wake && !wake.released) return;
@@ -143,14 +215,21 @@ function setMedia(title){
   if (!('mediaSession' in navigator)) return;
   try {
     navigator.mediaSession.metadata = new MediaMetadata({ title, artist: 'Listen Together' });
-    navigator.mediaSession.playbackState = 'playing';
+    navigator.mediaSession.playbackState = (shareCall ? !$('player').paused || !!tabCap : remotePlaying) ? 'playing' : 'paused';
   } catch {}
 }
 if ('mediaSession' in navigator) {
-  try {
-    navigator.mediaSession.setActionHandler('play',  () => (shareCall ? $('player') : $('music')).play());
-    navigator.mediaSession.setActionHandler('pause', () => (shareCall ? $('player') : $('music')).pause());
-  } catch {}
+  // Sharer: controls their own player. Listener: asks the sharer to do it.
+  const act = cmd => () => {
+    if (shareCall) return runCmd(cmd);
+    const m = $('music');
+    if (cmd === 'play' && m.paused) m.play().catch(() => {});
+    sendCmd(cmd);
+  };
+  const actions = { play:'play', pause:'pause', previoustrack:'prev', nexttrack:'next', seekbackward:'back', seekforward:'fwd' };
+  for (const [name, cmd] of Object.entries(actions)) {
+    try { navigator.mediaSession.setActionHandler(name, act(cmd)); } catch {}
+  }
 }
 // When you come back to the page, wake everything up again
 document.addEventListener('visibilitychange', () => {
@@ -170,10 +249,13 @@ function startCall(stream){
     if (!conn || !conn.open) return;
     if (curTitle) conn.send({ t:'title', name: curTitle });
     if (curSnap) conn.send({ t:'snap', img: curSnap });
+    sendState();
   }, 3000);
+  sendState();
 }
 function stopSharing(){
   if (shareCall) { shareCall.close(); shareCall = null; }
+  if (conn && conn.open) conn.send({ t:'state', mode:'none' });
   if (tabCap) { tabCap.getTracks().forEach(t => t.stop()); tabCap = null; }
   const p = $('player'); p.pause(); p.classList.add('hide');
   $('stop').classList.add('hide'); $('tab').textContent = 'Share a browser tab (computer only)';
